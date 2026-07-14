@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Generated output
+*.gcode
+*.png
+!docs/*.png
