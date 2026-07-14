@@ -2,17 +2,20 @@
 """
 qr2gcode — turn a URL (or any text) into:
   1. a QR code PNG preview, and
-  2. printable FDM G-code (flat base plate + raised dark modules).
+  2. a printable model of it — flat base plate + raised dark modules — as either
+     single-color FDM G-code, or multi-body STL / 3MF for AMS/MMU printing.
 
-The dark modules are printed on top of a solid base. If you enable a color
-swap (--swap), an M600 pause is inserted between the base and the modules so
-you can change to a contrasting filament — this is what makes the printed QR
-reliably scannable (dark modules, light base).
+For single-color prints, --swap inserts an M600 pause between the base and the
+modules so you can change to a contrasting filament. For AMS/MMU, export STL or
+3MF and assign one filament to the base body and another to the modules body in
+your slicer — the slicer handles tool changes and purging.
 
 Pure-Python. Only dependency: segno  (pip install segno)
 
-Example:
-  python qr2gcode.py "https://taverna-nikos.kefaloniamenus.eu" --swap
+Examples:
+  python qr2gcode.py "https://x.kefaloniamenus.eu"                    # G-code
+  python qr2gcode.py "https://x.kefaloniamenus.eu" --swap             # + M600 pause
+  python qr2gcode.py "https://x.kefaloniamenus.eu" --format 3mf       # AMS/Bambu
 """
 
 import argparse
@@ -23,6 +26,8 @@ try:
     import segno
 except ImportError:
     sys.exit("Missing dependency. Run:  pip install segno")
+
+import mesh_export
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -273,36 +278,74 @@ def main():
     p.add_argument("--density", type=float, default=1.24,
                    help="filament density g/cm^3 (PLA ~1.24)")
 
+    # Output formats
+    p.add_argument("--format", default="gcode",
+                   choices=["gcode", "stl", "3mf", "all"],
+                   help="output format. gcode=single-color print; "
+                        "stl/3mf=multi-body geometry for AMS/MMU (assign colors "
+                        "in your slicer); all=everything (default: gcode)")
+
+    # Colors for 3MF display (base plate + dark modules)
+    p.add_argument("--base-color", default="#FFFFFF",
+                   help="base plate color for 3MF (default: #FFFFFF)")
+    p.add_argument("--module-color", default="#000000",
+                   help="module color for 3MF (default: #000000)")
+
     # Behavior
     p.add_argument("--swap", action="store_true",
-                   help="insert M600 pause for a contrasting module color")
+                   help="G-code only: insert M600 pause for a contrasting module color")
     p.add_argument("--no-png", action="store_true", help="skip PNG preview")
 
     opts = p.parse_args()
 
     matrix, qr = build_matrix(opts.data, opts.error, opts.border)
     n = len(matrix)
+    module_mm = opts.size / n
 
     if not opts.no_png:
         png_path = f"{opts.out}.png"
         save_png(qr, png_path, opts.border)
         print(f"[ok] QR preview  -> {png_path}")
 
-    gcode, fil_m, fil_g = generate_gcode(matrix, opts)
-    gcode_path = f"{opts.out}.gcode"
-    with open(gcode_path, "w") as f:
-        f.write(gcode)
+    want = {opts.format} if opts.format != "all" else {"gcode", "stl", "3mf"}
+    fil_m = fil_g = None
 
-    module_mm = opts.size / n
-    print(f"[ok] G-code      -> {gcode_path}")
+    # G-code (single-color print path)
+    if "gcode" in want:
+        gcode, fil_m, fil_g = generate_gcode(matrix, opts)
+        with open(f"{opts.out}.gcode", "w") as f:
+            f.write(gcode)
+        print(f"[ok] G-code      -> {opts.out}.gcode")
+
+    # Mesh geometry (multi-body, for AMS/MMU via slicer)
+    if want & {"stl", "3mf"}:
+        bodies = mesh_export.build_bodies(
+            matrix, opts.size, opts.base_height, opts.module_height,
+            opts.bed_x, opts.bed_y)
+
+        if "stl" in want:
+            mesh_export.write_stl_binary(f"{opts.out}_base.stl", *bodies["base"])
+            mesh_export.write_stl_binary(f"{opts.out}_modules.stl", *bodies["modules"])
+            print(f"[ok] STL (base)  -> {opts.out}_base.stl")
+            print(f"[ok] STL (mods)  -> {opts.out}_modules.stl")
+
+        if "3mf" in want:
+            mesh_export.write_3mf(
+                f"{opts.out}.3mf", bodies,
+                {"base": opts.base_color, "modules": opts.module_color})
+            print(f"[ok] 3MF         -> {opts.out}.3mf")
+
     print()
     print(f"  modules       {n} x {n}")
     print(f"  printed size  {opts.size} x {opts.size} mm")
     print(f"  module pitch  {module_mm:.2f} mm  "
           f"({'OK' if module_mm >= 2.0 else 'WARNING: <2mm may not scan'})")
     print(f"  total height  {opts.base_height + opts.module_height:.2f} mm")
-    print(f"  color swap    {'yes (M600)' if opts.swap else 'no'}")
-    print(f"  est filament  {fil_m:.2f} m  (~{fil_g:.1f} g)")
+    if fil_m is not None:
+        print(f"  color swap    {'yes (M600)' if opts.swap else 'no'}")
+        print(f"  est filament  {fil_m:.2f} m  (~{fil_g:.1f} g)")
+    if want & {"stl", "3mf"}:
+        print(f"  bodies        base + modules (assign 2 filaments in slicer)")
     if module_mm < 2.0:
         print()
         print("  !  Modules are small. Increase --size or lower --error "
